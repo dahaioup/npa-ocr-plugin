@@ -31,22 +31,24 @@ pub struct Engine {
 impl Engine {
     /// 按设置加载全部模型。
     pub fn load(settings: &Settings) -> Result<Engine> {
-        let model_dir = resolve_model_dir(settings)
-            .with_context(|| "找不到模型目录；可在插件设置里指定，或用 NPA_OCR_MODEL_DIR 指定")?;
-        let det_path = model_dir.join(&settings.det_model);
-        let rec_path = model_dir.join(&settings.rec_model);
+        // 按文件找，不按目录找：装插件时 tar 里的 models/ 子目录会被平铺掉。
+        let det_path = resolve_model_file(settings, &settings.det_model)
+            .with_context(|| "找不到检测模型；可在插件设置里指定 model_dir，或用 NPA_OCR_MODEL_DIR 指定")?;
+        let rec_path = resolve_model_file(settings, &settings.rec_model)
+            .with_context(|| "找不到识别模型；可在插件设置里指定 model_dir，或用 NPA_OCR_MODEL_DIR 指定")?;
         let cls_path = if settings.cls_model.trim().is_empty() {
             None
         } else {
-            let p = model_dir.join(&settings.cls_model);
-            if p.exists() {
-                Some(p)
-            } else {
-                tracing::warn!(path = %p.display(), "方向分类模型不存在，跳过方向纠正");
-                None
+            match resolve_model_file(settings, &settings.cls_model) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    tracing::warn!(error = %e, "方向分类模型不存在，跳过方向纠正");
+                    None
+                }
             }
         };
-        let dict_path = model_dir.join(&settings.dict_file);
+        let dict_path = resolve_model_file(settings, &settings.dict_file)
+            .with_context(|| "找不到识别字典；可在插件设置里指定 model_dir，或用 NPA_OCR_MODEL_DIR 指定")?;
 
         let dylib = resolve_ort_dylib(settings)
             .with_context(|| "找不到 libonnxruntime 动态库；可在插件设置里指定，或用 ORT_DYLIB_PATH 指定")?;
@@ -165,41 +167,64 @@ fn build_session(env: &Environment, path: &Path) -> Result<Session> {
         .with_context(|| format!("打开模型失败: {}", path.display()))
 }
 
-/// 模型目录解析链。
-pub fn resolve_model_dir(settings: &Settings) -> Result<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
+/// 解析单个模型文件的位置。
+///
+/// 为什么按「文件」而不是按「目录」找：NPA 装插件时会把 tar 包里的成员**平铺**到
+/// 插件目录（internal/pluginregistry/installer.go 的 unpackTarGz 只取文件名的 base），
+/// 所以发行包里的 `models/xxx.onnx` 到目标机上是 `plugins/ocr/xxx.onnx`，
+/// 没有 models 子目录。这里两种摆法都认。
+pub fn resolve_model_file(settings: &Settings, file_name: &str) -> Result<PathBuf> {
+    let file_name = file_name.trim();
+    if file_name.is_empty() {
+        bail!("模型文件名为空");
+    }
+    // 绝对路径直接用。
+    let as_path = PathBuf::from(file_name);
+    if as_path.is_absolute() {
+        if as_path.is_file() {
+            return Ok(as_path);
+        }
+        bail!("指定的模型文件不存在: {}", as_path.display());
+    }
+
+    let mut bases: Vec<PathBuf> = Vec::new();
     let explicit = settings.model_dir.trim();
     if !explicit.is_empty() {
-        candidates.push(PathBuf::from(explicit));
+        bases.push(PathBuf::from(explicit));
     }
     if let Ok(d) = std::env::var("NPA_OCR_MODEL_DIR") {
         if !d.trim().is_empty() {
-            candidates.push(PathBuf::from(d.trim()));
+            bases.push(PathBuf::from(d.trim()));
         }
     }
     for dir in data_dirs() {
-        candidates.push(dir.join("models"));
-        candidates.push(dir.join("plugins").join("ocr").join("models"));
+        bases.push(dir.join("models"));
+        bases.push(dir.join("plugins").join("ocr").join("models"));
+        bases.push(dir.join("plugins").join("ocr"));
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("models"));
-            candidates.push(dir.join("..").join("models"));
+            bases.push(dir.join("models"));
+            bases.push(dir.to_path_buf());
+            bases.push(dir.join("..").join("models"));
+            bases.push(dir.join("..").join("ocr").join("models"));
         }
     }
-    candidates.push(PathBuf::from("models"));
-    for c in &candidates {
-        if c.is_dir() {
-            return Ok(c.clone());
+    bases.push(PathBuf::from("models"));
+    bases.push(PathBuf::from("."));
+
+    let mut tried: Vec<String> = Vec::new();
+    for base in &bases {
+        for candidate in [base.join(file_name), base.join("models").join(file_name)] {
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+            tried.push(candidate.display().to_string());
         }
     }
     bail!(
-        "没有找到模型目录。候选：{}",
-        candidates
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect::<Vec<_>>()
-            .join(" / ")
+        "没有找到模型文件 {file_name}。试过：{}",
+        tried.join(" / ")
     )
 }
 

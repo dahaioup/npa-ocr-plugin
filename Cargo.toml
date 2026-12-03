@@ -13,7 +13,6 @@ clap = { version = "4", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "tiff", "gif", "bmp"] }
-imageproc = { version = "0.25", default-features = false, features = ["rayon"] }
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "api-23", "load-dynamic"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
 axum = { version = "0.7", default-features = false, features = ["http1", "json", "tokio"] }
