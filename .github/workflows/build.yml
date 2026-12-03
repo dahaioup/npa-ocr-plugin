@@ -259,6 +259,10 @@ jobs:
             fi
             cp ort/libonnxruntime* "$STAGE/"
           fi
+          # 动态库不能带可执行位：core 找插件进程时会在目录里挑「可执行文件」，
+          # 动态库带上 +x 会被当成候选（名字还排在插件可执行文件前面），
+          # 结果 core 去 exec 动态库 → exec format error。
+          chmod 644 "$STAGE"/libonnxruntime* "$STAGE"/onnxruntime.dll 2>/dev/null || true
           cp models/*.onnx models/*.txt "$STAGE/models/"
           tar -czf "$NAME.tar.gz" -C "$STAGE" .
           ls -la "$NAME.tar.gz"
