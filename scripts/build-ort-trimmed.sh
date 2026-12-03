@@ -29,7 +29,12 @@ command -v git >/dev/null || { echo "需要 git" >&2; exit 1; }
 command -v python3 >/dev/null || { echo "需要 python3" >&2; exit 1; }
 
 echo "== 拉取 onnxruntime v${VERSION} =="
-git clone --depth 1 --branch "v${VERSION}" --recursive \
+# 2026-11 起 microsoft/onnxruntime 仓库在 GitHub 上整体 404（连 ONNX 依赖的
+# microsoft/onnx 也没了），这一步现在预期会失败。失败不算 CI 失败：
+# build job 会自动回退到官方预编译版（scripts/fetch-ort.sh，见下面「裁剪版缺失时回退」）。
+# GIT_TERMINAL_PROMPT=0：仓库 404 时 git 会想要用户名密码，在 CI 里直接报错退出，
+# 不该卡在凭据提示上。
+GIT_TERMINAL_PROMPT=0 git clone --depth 1 --branch "v${VERSION}" --recursive \
   https://github.com/microsoft/onnxruntime.git "$WORK/onnxruntime"
 
 echo "== 装生成算子清单的依赖 =="
