@@ -22,6 +22,18 @@ pub fn info(settings: &Settings) -> Value {
         "capabilities": tools::tools().iter().map(|t| format!("ocr.{}", t.name)).collect::<Vec<_>>(),
         "permission": "core.file",
         "settings": Settings::spec(),
+        // 槽位自注册：core 靠这段声明知道「这个插件占哪个槽位、叫什么、
+        // 提供哪些能力、MCP 在哪个端口」。core 不再为每个插件硬编码一份
+        // 槽位表——新增插件只要在插件自己的握手里声明就行。
+        "slot": {
+            "name": "ocr",
+            "title": "文字识别",
+            "capabilities": ["ocr"],
+            "http_port": settings.mcp_port,
+            "http_exposure": "local",
+            "has_mcp": true,
+            "mcp_tls": false,
+        },
         "mcp": {
             "endpoint": format!("http://{}:{}/mcp", settings.mcp_bind, settings.mcp_port),
             "tls": false,
