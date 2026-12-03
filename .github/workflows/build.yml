@@ -64,6 +64,7 @@ jobs:
           - goos: linux
             goarch: amd64
             target: x86_64-unknown-linux-gnu.2.28
+            out_target: x86_64-unknown-linux-gnu
             rust_target: x86_64-unknown-linux-gnu
             runner: ubuntu-latest
             builder: zig
@@ -74,6 +75,7 @@ jobs:
           - goos: linux
             goarch: arm64
             target: aarch64-unknown-linux-gnu.2.28
+            out_target: aarch64-unknown-linux-gnu
             rust_target: aarch64-unknown-linux-gnu
             runner: ubuntu-latest
             builder: zig
@@ -86,6 +88,7 @@ jobs:
           - goos: windows
             goarch: amd64
             target: x86_64-pc-windows-gnu
+            out_target: x86_64-pc-windows-gnu
             rust_target: x86_64-pc-windows-gnu
             runner: ubuntu-latest
             builder: cargo
@@ -96,6 +99,7 @@ jobs:
           - goos: darwin
             goarch: amd64
             target: x86_64-apple-darwin
+            out_target: x86_64-apple-darwin
             rust_target: x86_64-apple-darwin
             runner: macos-15-intel
             builder: cargo
@@ -106,6 +110,7 @@ jobs:
           - goos: darwin
             goarch: arm64
             target: aarch64-apple-darwin
+            out_target: aarch64-apple-darwin
             rust_target: aarch64-apple-darwin
             runner: macos-15
             builder: cargo
@@ -189,19 +194,19 @@ jobs:
             cargo build --release --target ${{ matrix.target }}
           fi
           # 硬校验：产物不存在就直接失败，不许把失败伪装成成功留给后面的步骤。
-          BIN="target/${{ matrix.target }}/release/npa-ocr"
+          BIN="target/${{ matrix.out_target }}/release/npa-ocr"
           if [ ! -f "$BIN" ] && [ ! -f "$BIN.exe" ]; then
             echo "::error::编译结束但产物不存在：$BIN"
             exit 1
           fi
-          ls -la target/${{ matrix.target }}/release/npa-ocr*
+          ls -la target/${{ matrix.out_target }}/release/npa-ocr*
         shell: bash
 
       - name: 冒烟自检
         if: matrix.native
         run: |
           set -euo pipefail
-          BIN="target/${{ matrix.target }}/release/npa-ocr"
+          BIN="target/${{ matrix.out_target }}/release/npa-ocr"
           if [ ! -x "$BIN" ]; then
             echo "::error::冒烟自检找不到可执行文件：$BIN"
             exit 1
@@ -222,7 +227,7 @@ jobs:
           # 包内的可执行文件名：NPA 安装后落成 <executable>-<goos>-<goarch>，
           # core 按这个名字找插件进程（internal/plugin/manager.go:149-168）。
           BIN_NAME="npa-ocr-${{ matrix.goos }}-${{ matrix.goarch }}"
-          BIN="target/${{ matrix.target }}/release/npa-ocr"
+          BIN="target/${{ matrix.out_target }}/release/npa-ocr"
           STAGE="stage"
           rm -rf "$STAGE"
           mkdir -p "$STAGE/models"

@@ -29,13 +29,33 @@ command -v git >/dev/null || { echo "需要 git" >&2; exit 1; }
 command -v python3 >/dev/null || { echo "需要 python3" >&2; exit 1; }
 
 echo "== 拉取 onnxruntime v${VERSION} =="
-# 2026-11 起 microsoft/onnxruntime 仓库在 GitHub 上整体 404（连 ONNX 依赖的
-# microsoft/onnx 也没了），这一步现在预期会失败。失败不算 CI 失败：
-# build job 会自动回退到官方预编译版（scripts/fetch-ort.sh，见下面「裁剪版缺失时回退」）。
-# GIT_TERMINAL_PROMPT=0：仓库 404 时 git 会想要用户名密码，在 CI 里直接报错退出，
-# 不该卡在凭据提示上。
-GIT_TERMINAL_PROMPT=0 git clone --depth 1 --branch "v${VERSION}" --recursive \
-  https://github.com/microsoft/onnxruntime.git "$WORK/onnxruntime"
+# 2026-11 起 microsoft/onnxruntime 仓库在 GitHub 上整体 404（API、网页、codeload 都是 404），
+# 这一步现在预期会失败。失败不算 CI 失败：build job 会自动回退到官方预编译版
+# （scripts/fetch-ort.sh，见下面「裁剪版缺失时回退」）。
+#
+# 两条取源码的路子：
+#   1) codeload 的 tarball —— 不走 git，最不容易被别的东西干扰；
+#   2) git clone —— 要清掉 checkout 注入的 extraheader：actions/checkout 会在 job 级写
+#      http.https://github.com/.extraheader，而那个 token 只对当前仓库有权，
+#      拿它去 clone 别的仓库会被打成 404，git 转而向终端索要用户名密码 → CI 里必挂。
+# GIT_TERMINAL_PROMPT=0：真要凭据时直接报错退出，不该卡在凭据提示上。
+SRC_DIR="$WORK/onnxruntime"
+fetch_source() {
+  if curl -fsSL --retry 3 --retry-delay 3 \
+      "https://codeload.github.com/microsoft/onnxruntime/tar.gz/refs/tags/v${VERSION}" \
+      -o "$WORK/src.tar.gz"; then
+    mkdir -p "$SRC_DIR"
+    tar -xzf "$WORK/src.tar.gz" -C "$SRC_DIR" --strip-components=1
+    return 0
+  fi
+  GIT_TERMINAL_PROMPT=0 git -c "http.https://github.com/.extraheader=" \
+    clone --depth 1 --branch "v${VERSION}" --recursive \
+    https://github.com/microsoft/onnxruntime.git "$SRC_DIR"
+}
+if ! fetch_source; then
+  echo "取不到 onnxruntime v${VERSION} 源码，跳过裁剪版构建" >&2
+  exit 1
+fi
 
 echo "== 装生成算子清单的依赖 =="
 python3 -m pip install --quiet --upgrade onnx numpy
