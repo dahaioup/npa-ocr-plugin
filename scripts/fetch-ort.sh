@@ -36,7 +36,9 @@ case "$ASSET" in
 esac
 
 # 官方包里动态库在 lib/ 下（windows 是 onnxruntime.dll）
-LIB="$(find "$TMP" -type f \( -name 'libonnxruntime.so*' -o -name 'libonnxruntime*.dylib' -o -name 'onnxruntime.dll' \) | head -n 1)"
+# 用 find -print -quit 而不是 `find | head -n 1`：后者会让 find 收到 SIGPIPE，
+# 在 set -o pipefail 下会把整个脚本判成失败（包里通常有 .so 和 .so.1.23.2 两个匹配）。
+LIB="$(find "$TMP" -type f \( -name 'libonnxruntime.so*' -o -name 'libonnxruntime*.dylib' -o -name 'onnxruntime.dll' \) -print -quit)"
 if [ -z "$LIB" ]; then
   echo "包里没找到动态库" >&2
   exit 1

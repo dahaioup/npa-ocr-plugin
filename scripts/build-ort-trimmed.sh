@@ -66,7 +66,9 @@ cd "$WORK/onnxruntime"
 
 echo "== 收集产物 =="
 mkdir -p "$OUT_DIR"
-LIB="$(find "$WORK/onnxruntime/build/Release" -name 'libonnxruntime.so*' -type f | head -n 1)"
+# find -print -quit：不用 `find | head -n 1`，避免 find 收到 SIGPIPE 后
+# 在 set -o pipefail 下把脚本判成失败（build/Release 下常有多个匹配）。
+LIB="$(find "$WORK/onnxruntime/build/Release" -name 'libonnxruntime.so*' -type f -print -quit)"
 [ -n "$LIB" ] || { echo "编译产物里没找到 libonnxruntime.so" >&2; exit 1; }
 cp "$LIB" "$OUT_DIR/"
 ls -la "$OUT_DIR"
