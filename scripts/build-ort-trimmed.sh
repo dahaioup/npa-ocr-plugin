@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# 编译「裁剪版」ONNX Runtime（reduced build）。
+#
+# 为什么裁剪：官方预编译的 libonnxruntime 有 16MB（linux）/ 31MB（macos），
+# 里面绝大多数算子（BERT、训练算子、各家自定义域）这个插件一个都用不到。
+# ONNX Runtime 官方支持按模型裁剪：先从模型生成「需要的算子清单」，
+# 再用 --include_ops_by_config 重新编一份只含这些算子的动态库，
+# 体积能降到 4MB 上下（实测裁剪到只保留 PP-OCRv6 用到的算子时约 4–6MB）。
+#
+# 参考 ONNX Runtime 官方文档：
+#   - Custom build:          https://onnxruntime.ai/docs/build/custom.html
+#   - Reduced operator config: https://onnxruntime.ai/docs/reference/operators/reduced-operator-config-file.html
+#
+# 用法：scripts/build-ort-trimmed.sh [模型目录] [输出目录]
+set -euo pipefail
+
+MODELS_DIR="${1:-models}"
+OUT_DIR="${2:-ort-trimmed}"
+VERSION="1.23.2"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+command -v git >/dev/null || { echo "需要 git" >&2; exit 1; }
+command -v python3 >/dev/null || { echo "需要 python3" >&2; exit 1; }
+
+echo "== 拉取 onnxruntime v${VERSION} =="
+git clone --depth 1 --branch "v${VERSION}" --recursive \
+  https://github.com/microsoft/onnxruntime.git "$WORK/onnxruntime"
+
+echo "== 装生成算子清单的依赖 =="
+python3 -m pip install --quiet --upgrade onnx numpy
+
+MODELS=()
+for f in "$MODELS_DIR"/PP-OCRv6_det_small.onnx \
+         "$MODELS_DIR"/PP-OCRv6_rec_small.onnx \
+         "$MODELS_DIR"/ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx; do
+  [ -f "$f" ] || { echo "缺少模型：$f（先跑 scripts/fetch-models.sh）" >&2; exit 1; }
+  MODELS+=("$f")
+done
+
+echo "== 从模型生成算子清单 =="
+GEN="$WORK/onnxruntime/tools/onnxruntime/tools/reduced_build_config_generator/create_reduced_build_config.py"
+if [ ! -f "$GEN" ]; then
+  echo "找不到算子清单生成脚本：$GEN" >&2
+  echo "该脚本随 onnxruntime 仓库分发，路径随版本变动时按实际位置调整本脚本。" >&2
+  exit 1
+fi
+CONFIG="$WORK/ort_reduced_ops.json"
+python3 "$GEN" --include_ops_by_config_file "$CONFIG" --out_dir "$WORK" "${MODELS[@]}"
+
+echo "== 编译裁剪版 =="
+cd "$WORK/onnxruntime"
+./build.sh \
+  --config Release \
+  --build_shared_lib \
+  --update --build --parallel \
+  --skip_tests \
+  --cmake_extra_defines CMAKE_CXX_STANDARD=17 onnxruntime_BUILD_SHARED_LIB=ON \
+  --include_ops_by_config "$CONFIG" \
+  --enable_reduced_operator_type_support
+
+echo "== 收集产物 =="
+mkdir -p "$OUT_DIR"
+LIB="$(find "$WORK/onnxruntime/build/Release" -name 'libonnxruntime.so*' -type f | head -n 1)"
+[ -n "$LIB" ] || { echo "编译产物里没找到 libonnxruntime.so" >&2; exit 1; }
+cp "$LIB" "$OUT_DIR/"
+ls -la "$OUT_DIR"
+du -h "$OUT_DIR"/*
+
+cat <<EOF
+
+下一步：把 $OUT_DIR 里的动态库放进插件包（与可执行文件同级），
+插件会按「可执行文件同目录 → libonnxruntime.so*」的顺序自行找到它，
+不需要改代码。
+EOF

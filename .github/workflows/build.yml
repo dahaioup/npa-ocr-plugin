@@ -1,0 +1,243 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  # 插件产物上限 60MB（模型 32MB + ONNX Runtime 动态库 + 插件本体）。
+  MAX_ARTIFACT_MB: "60"
+
+jobs:
+  # 裁剪版 ONNX Runtime：只保留用到的算子，体积约 4–6MB。
+  #
+  # 为什么在 manylinux_2_28 容器里编：目标机（麒麟 V10 / UOS 20）是 glibc 2.28，
+  # 而 ubuntu-latest 是 glibc 2.39 —— 在 runner 上直接编出来的 .so 到了目标机上
+  # 会报 GLIBC_2.3x not found。官方预编译版是 manylinux_2_27 基线，本来就安全；
+  # 自编的裁剪版必须自己把基线压到 2.28。
+  #
+  # 本机实测：官方预编译版已经能进 60MB 门禁（发布包 36–37MB），裁剪版是余量不是必需，
+  # 所以这个 job 失败不该拖垮全部平台 —— continue-on-error，缺了就用官方预编译版。
+  ort-trimmed:
+    name: 裁剪版 ONNX Runtime (linux-x64)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: 在 manylinux_2_28 容器里编裁剪版
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD:/work" -w /work \
+            quay.io/pypa/manylinux_2_28_x86_64 \
+            bash -lc 'scripts/build-ort-trimmed.sh models ort-trimmed'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ort-trimmed-linux-x64
+          path: ort-trimmed/
+          if-no-files-found: error
+
+  build:
+    name: ${{ matrix.goos }}-${{ matrix.goarch }}
+    needs: ort-trimmed
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux x86_64：zig 交叉编译，链接 glibc 2.28
+          # （和 npa-remote 同一个理由：runner 的 glibc 太新，目标机起不来）
+          - goos: linux
+            goarch: amd64
+            target: x86_64-unknown-linux-gnu.2.28
+            rust_target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+            builder: zig
+            native: false
+            ort_platform: linux-x64
+            ort_source: trimmed
+          # Linux aarch64：zig 交叉编译，链接 glibc 2.28（麒麟 V10 / UOS 20 就是 2.28）
+          - goos: linux
+            goarch: arm64
+            target: aarch64-unknown-linux-gnu.2.28
+            rust_target: aarch64-unknown-linux-gnu
+            runner: ubuntu-latest
+            builder: zig
+            native: false
+            ort_platform: linux-aarch64
+            ort_source: prebuilt
+          # Windows x86_64：mingw 交叉编译 + 静态 CRT
+          # （静态 CRT 才能在没有装 VC++ 运行时的干净 Windows 上直接跑；
+          #   ONNX Runtime 是 DLL，随包放在 exe 旁边，Windows 会先搜 exe 所在目录）
+          - goos: windows
+            goarch: amd64
+            target: x86_64-pc-windows-gnu
+            rust_target: x86_64-pc-windows-gnu
+            runner: ubuntu-latest
+            builder: cargo
+            native: false
+            static_crt: "-C target-feature=+crt-static"
+            ort_platform: windows-x64
+            ort_source: prebuilt
+          - goos: darwin
+            goarch: amd64
+            target: x86_64-apple-darwin
+            rust_target: x86_64-apple-darwin
+            runner: macos-13
+            builder: cargo
+            native: true
+            static_crt: ""
+            ort_platform: osx-x64
+            ort_source: prebuilt
+          - goos: darwin
+            goarch: arm64
+            target: aarch64-apple-darwin
+            rust_target: aarch64-apple-darwin
+            runner: macos-14
+            builder: cargo
+            native: true
+            static_crt: ""
+            ort_platform: osx-arm64
+            ort_source: prebuilt
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 装 Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: 装缓存
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: 装 zig（Linux 交叉编译用）
+        if: matrix.builder == 'zig'
+        run: |
+          set -euo pipefail
+          ZIG_VERSION=0.13.0
+          curl -sSL "https://ziglang.org/download/${ZIG_VERSION}/zig-linux-x86_64-${ZIG_VERSION}.tar.xz" -o zig.tar.xz
+          tar -xf zig.tar.xz
+          mv "zig-linux-x86_64-${ZIG_VERSION}" /opt/zig
+          echo "/opt/zig" >> "$GITHUB_PATH"
+          ln -sf /opt/zig/zig /usr/local/bin/zig
+
+      - name: 装 cargo-zigbuild
+        if: matrix.builder == 'zig'
+        run: cargo install cargo-zigbuild --locked
+
+      - name: 装 mingw-w64（Windows 交叉编译用）
+        if: matrix.goos == 'windows'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y mingw-w64
+
+      - name: 下载模型
+        run: scripts/fetch-models.sh models
+
+      - name: 取 ONNX Runtime（裁剪版）
+        if: matrix.ort_source == 'trimmed'
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: ort-trimmed-linux-x64
+          path: ort
+
+      - name: 取 ONNX Runtime（官方预编译版）
+        if: matrix.ort_source == 'prebuilt'
+        run: scripts/fetch-ort.sh ${{ matrix.ort_platform }} ort
+
+      - name: 裁剪版缺失时回退到官方预编译版
+        if: matrix.ort_source == 'trimmed'
+        run: |
+          set -euo pipefail
+          if ! ls ort/libonnxruntime* >/dev/null 2>&1; then
+            echo "::warning::裁剪版 ONNX Runtime 没拿到，改用官方预编译版"
+            scripts/fetch-ort.sh ${{ matrix.ort_platform }} ort
+          fi
+
+      - name: 编译
+        run: |
+          set -euo pipefail
+          # 静态 CRT（Windows）+ $ORIGIN rpath（Linux，让随包的 ONNX Runtime 动态库
+          # 不需要改 LD_LIBRARY_PATH 就能被找到）。
+          RUSTFLAGS="${{ matrix.static_crt }}"
+          if [ "${{ matrix.goos }}" = "linux" ]; then
+            RUSTFLAGS="$RUSTFLAGS -C link-arg=-Wl,-rpath,\$ORIGIN"
+          fi
+          export RUSTFLAGS
+          if [ "${{ matrix.builder }}" = "zig" ]; then
+            cargo zigbuild --release --target ${{ matrix.target }}
+          else
+            cargo build --release --target ${{ matrix.target }}
+          fi
+        shell: bash
+
+      - name: 冒烟自检
+        if: matrix.native
+        run: |
+          set -euo pipefail
+          BIN="target/${{ matrix.target }}/release/npa-ocr"
+          export NPA_OCR_MODEL_DIR="$PWD/models"
+          export ORT_DYLIB_PATH="$(ls "$PWD"/ort/libonnxruntime* "$PWD"/ort/onnxruntime.dll 2>/dev/null | head -n 1)"
+          "$BIN" selftest
+        shell: bash
+
+      - name: 打包
+        run: |
+          set -euo pipefail
+          # 产物文件名：仓库约定 npa-plugin-<name>_<os>_<arch>
+          NAME="npa-plugin-ocr_${{ matrix.goos }}_${{ matrix.goarch }}"
+          # 包内的可执行文件名：NPA 安装后落成 <executable>-<goos>-<goarch>，
+          # core 按这个名字找插件进程（internal/plugin/manager.go:149-168）。
+          BIN_NAME="npa-ocr-${{ matrix.goos }}-${{ matrix.goarch }}"
+          BIN="target/${{ matrix.target }}/release/npa-ocr"
+          STAGE="stage"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/models"
+          if [ "${{ matrix.goos }}" = "windows" ]; then
+            NAME="$NAME.zip"
+            BIN_NAME="$BIN_NAME.exe"
+            cp "$BIN.exe" "$STAGE/$BIN_NAME"
+            cp ort/onnxruntime.dll "$STAGE/" 2>/dev/null || true
+          else
+            cp "$BIN" "$STAGE/$BIN_NAME"
+            chmod +x "$STAGE/$BIN_NAME"
+            cp ort/libonnxruntime* "$STAGE/" 2>/dev/null || true
+          fi
+          cp models/*.onnx models/*.txt "$STAGE/models/"
+          if [ "${{ matrix.goos }}" = "windows" ]; then
+            (cd "$STAGE" && zip -qr "../$NAME" .)
+          else
+            tar -czf "$NAME.tar.gz" -C "$STAGE" .
+          fi
+        shell: bash
+
+      - name: 体积门禁（≤60MB）
+        run: |
+          set -euo pipefail
+          NAME="npa-plugin-ocr_${{ matrix.goos }}_${{ matrix.goarch }}"
+          if [ "${{ matrix.goos }}" = "windows" ]; then
+            ART="$NAME.zip"
+          else
+            ART="$NAME.tar.gz"
+          fi
+          SIZE=$(du -k "$ART" | cut -f1)
+          echo "$ART = ${SIZE}KB"
+          if [ "$SIZE" -gt $(( $(echo "$MAX_ARTIFACT_MB" | tr -d '"') * 1024 )) ]; then
+            echo "::error::产物超过 ${MAX_ARTIFACT_MB}MB"
+            exit 1
+          fi
+        shell: bash
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npa-plugin-ocr_${{ matrix.goos }}_${{ matrix.goarch }}
+          path: npa-plugin-ocr_${{ matrix.goos }}_${{ matrix.goarch }}*
+          if-no-files-found: error

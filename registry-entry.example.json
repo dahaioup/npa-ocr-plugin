@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "plugins": [
+    {
+      "id": "npa-ocr",
+      "name": "NPA OCR 插件",
+      "version": "0.1.0",
+      "protocol": "1",
+      "description": "屏幕图像文字识别：ONNX Runtime + PP-OCRv6 small，中英文，返回文字与文本框坐标。",
+      "license": "MIT OR Apache-2.0",
+      "capabilities": [
+        "ocr.ocr",
+        "ocr.detect"
+      ],
+      "mcp": {
+        "endpoint": "http://127.0.0.1:56755/mcp",
+        "tls": false,
+        "tools": [
+          "ocr",
+          "detect"
+        ]
+      },
+      "install": {
+        "dir": "plugins/ocr",
+        "executable": "npa-ocr"
+      },
+      "artifacts": [
+        {
+          "os": "linux",
+          "arch": "amd64",
+          "url": "https://example.com/npa-ocr/npa-plugin-ocr_linux_amd64.tar.gz",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+          "size": 0
+        },
+        {
+          "os": "linux",
+          "arch": "arm64",
+          "url": "https://example.com/npa-ocr/npa-plugin-ocr_linux_arm64.tar.gz",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+          "size": 0
+        },
+        {
+          "os": "windows",
+          "arch": "amd64",
+          "url": "https://example.com/npa-ocr/npa-plugin-ocr_windows_amd64.zip",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+          "size": 0
+        },
+        {
+          "os": "darwin",
+          "arch": "amd64",
+          "url": "https://example.com/npa-ocr/npa-plugin-ocr_darwin_amd64.tar.gz",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+          "size": 0
+        },
+        {
+          "os": "darwin",
+          "arch": "arm64",
+          "url": "https://example.com/npa-ocr/npa-plugin-ocr_darwin_arm64.tar.gz",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+          "size": 0
+        }
+      ]
+    }
+  ]
+}
