@@ -20,6 +20,11 @@ VERSION="1.23.2"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
+# 路径要绝对化：下面会 cd 到 ONNX Runtime 源码目录，相对路径会落到临时目录里，
+# 然后被上面的 trap 删掉，CI 上传到不了裁剪版的产物。
+case "$MODELS_DIR" in /*) ;; *) MODELS_DIR="$PWD/$MODELS_DIR" ;; esac
+case "$OUT_DIR" in /*) ;; *) OUT_DIR="$PWD/$OUT_DIR" ;; esac
+
 command -v git >/dev/null || { echo "需要 git" >&2; exit 1; }
 command -v python3 >/dev/null || { echo "需要 python3" >&2; exit 1; }
 

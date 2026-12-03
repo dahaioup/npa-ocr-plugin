@@ -26,19 +26,30 @@ jobs:
     name: 裁剪版 ONNX Runtime (linux-x64)
     runs-on: ubuntu-latest
     continue-on-error: true
+    # 裁剪版只是省体积的余量：从源码编 ONNX Runtime 很慢，超时就算失败，
+    # build job 会自动回退到官方预编译版（见下面「裁剪版缺失时回退」那一步）。
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - name: 下载模型（裁剪版要靠模型算出算子清单）
+        run: bash scripts/fetch-models.sh models
       - name: 在 manylinux_2_28 容器里编裁剪版
+        # 从源码编 ONNX Runtime 很慢，也可能编不过（依赖装不上、算子清单生成失败）。
+        # 这一步失败不算 CI 失败：build job 会自动回退到官方预编译版。
+        continue-on-error: true
+        timeout-minutes: 40
         run: |
           set -euo pipefail
           docker run --rm -v "$PWD:/work" -w /work \
             quay.io/pypa/manylinux_2_28_x86_64 \
-            bash -lc 'scripts/build-ort-trimmed.sh models ort-trimmed'
+            bash -lc 'bash scripts/build-ort-trimmed.sh models ort-trimmed'
       - uses: actions/upload-artifact@v4
+        # 编裁剪版没成功时这里没有东西可传，不能因此把 job 判失败。
+        continue-on-error: true
         with:
           name: ort-trimmed-linux-x64
           path: ort-trimmed/
-          if-no-files-found: error
+          if-no-files-found: warn
 
   build:
     name: ${{ matrix.goos }}-${{ matrix.goarch }}
@@ -139,7 +150,7 @@ jobs:
           sudo apt-get install -y mingw-w64
 
       - name: 下载模型
-        run: scripts/fetch-models.sh models
+        run: bash scripts/fetch-models.sh models
 
       - name: 取 ONNX Runtime（裁剪版）
         if: matrix.ort_source == 'trimmed'
@@ -151,7 +162,7 @@ jobs:
 
       - name: 取 ONNX Runtime（官方预编译版）
         if: matrix.ort_source == 'prebuilt'
-        run: scripts/fetch-ort.sh ${{ matrix.ort_platform }} ort
+        run: bash scripts/fetch-ort.sh ${{ matrix.ort_platform }} ort
 
       - name: 裁剪版缺失时回退到官方预编译版
         if: matrix.ort_source == 'trimmed'
@@ -159,7 +170,7 @@ jobs:
           set -euo pipefail
           if ! ls ort/libonnxruntime* >/dev/null 2>&1; then
             echo "::warning::裁剪版 ONNX Runtime 没拿到，改用官方预编译版"
-            scripts/fetch-ort.sh ${{ matrix.ort_platform }} ort
+            bash scripts/fetch-ort.sh ${{ matrix.ort_platform }} ort
           fi
 
       - name: 编译
@@ -177,6 +188,13 @@ jobs:
           else
             cargo build --release --target ${{ matrix.target }}
           fi
+          # 硬校验：产物不存在就直接失败，不许把失败伪装成成功留给后面的步骤。
+          BIN="target/${{ matrix.target }}/release/npa-ocr"
+          if [ ! -f "$BIN" ] && [ ! -f "$BIN.exe" ]; then
+            echo "::error::编译结束但产物不存在：$BIN"
+            exit 1
+          fi
+          ls -la target/${{ matrix.target }}/release/npa-ocr*
         shell: bash
 
       - name: 冒烟自检
@@ -184,8 +202,15 @@ jobs:
         run: |
           set -euo pipefail
           BIN="target/${{ matrix.target }}/release/npa-ocr"
+          if [ ! -x "$BIN" ]; then
+            echo "::error::冒烟自检找不到可执行文件：$BIN"
+            exit 1
+          fi
           export NPA_OCR_MODEL_DIR="$PWD/models"
-          export ORT_DYLIB_PATH="$(ls "$PWD"/ort/libonnxruntime* "$PWD"/ort/onnxruntime.dll 2>/dev/null | head -n 1)"
+          # ls 找不到任何一个名字时会返回非 0，pipefail + errexit 下会让这一步直接挂掉，
+          # 所以这里显式吞掉失败（没有动态库时让 selftest 自己报清楚的错）。
+          ORT_DYLIB_PATH="$(ls "$PWD"/ort/libonnxruntime* "$PWD"/ort/onnxruntime.dll 2>/dev/null | head -n 1 || true)"
+          export ORT_DYLIB_PATH
           "$BIN" selftest
         shell: bash
 
@@ -202,31 +227,45 @@ jobs:
           rm -rf "$STAGE"
           mkdir -p "$STAGE/models"
           if [ "${{ matrix.goos }}" = "windows" ]; then
-            NAME="$NAME.zip"
             BIN_NAME="$BIN_NAME.exe"
-            cp "$BIN.exe" "$STAGE/$BIN_NAME"
-            cp ort/onnxruntime.dll "$STAGE/" 2>/dev/null || true
+            SRC="$BIN.exe"
           else
-            cp "$BIN" "$STAGE/$BIN_NAME"
-            chmod +x "$STAGE/$BIN_NAME"
-            cp ort/libonnxruntime* "$STAGE/" 2>/dev/null || true
+            SRC="$BIN"
+          fi
+          if [ ! -f "$SRC" ]; then
+            echo "::error::产物不存在：$SRC"
+            exit 1
+          fi
+          cp "$SRC" "$STAGE/$BIN_NAME"
+          chmod +x "$STAGE/$BIN_NAME" 2>/dev/null || true
+          # ONNX Runtime 动态库和模型要和可执行文件同级（插件按「可执行文件同目录」
+          # 找 libonnxruntime.so*），Windows 是 onnxruntime.dll。
+          # 缺了就直接失败：少带动态库的包到了目标机上根本起不来。
+          if [ "${{ matrix.goos }}" = "windows" ]; then
+            if [ ! -f ort/onnxruntime.dll ]; then
+              echo "::error::缺少 ONNX Runtime 动态库：ort/onnxruntime.dll"
+              exit 1
+            fi
+            cp ort/onnxruntime.dll "$STAGE/"
+          else
+            if ! ls ort/libonnxruntime* >/dev/null 2>&1; then
+              echo "::error::缺少 ONNX Runtime 动态库：ort/libonnxruntime*"
+              exit 1
+            fi
+            cp ort/libonnxruntime* "$STAGE/"
           fi
           cp models/*.onnx models/*.txt "$STAGE/models/"
-          if [ "${{ matrix.goos }}" = "windows" ]; then
-            (cd "$STAGE" && zip -qr "../$NAME" .)
-          else
-            tar -czf "$NAME.tar.gz" -C "$STAGE" .
-          fi
+          tar -czf "$NAME.tar.gz" -C "$STAGE" .
+          ls -la "$NAME.tar.gz"
         shell: bash
 
       - name: 体积门禁（≤60MB）
         run: |
           set -euo pipefail
-          NAME="npa-plugin-ocr_${{ matrix.goos }}_${{ matrix.goarch }}"
-          if [ "${{ matrix.goos }}" = "windows" ]; then
-            ART="$NAME.zip"
-          else
-            ART="$NAME.tar.gz"
+          ART="npa-plugin-ocr_${{ matrix.goos }}_${{ matrix.goarch }}.tar.gz"
+          if [ ! -f "$ART" ]; then
+            echo "::error::产物不存在：$ART"
+            exit 1
           fi
           SIZE=$(du -k "$ART" | cut -f1)
           echo "$ART = ${SIZE}KB"
